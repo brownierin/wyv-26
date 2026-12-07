@@ -1,0 +1,106 @@
+$$ kernel_view.wds - enumerate, from a kernel debugger, the two callback lists
+$$ that a user-mode detector cannot reach.
+$$
+$$ This closes the one real blind spot in vmhide_detect.c: user mode can list
+$$ registered minifilters (FilterFindFirst) but has no way at all to enumerate
+$$ registry callbacks, so the CmRegisterCallbackEx component is otherwise only
+$$ detectable by its effects.
+$$
+$$ Nothing is loaded on the target. Attach a kernel debugger to the analysis
+$$ guest (VMware: add
+$$     serial0.present          = "TRUE"
+$$     serial0.fileType         = "pipe"
+$$     serial0.fileName         = "\\.\pipe\com_dbg"
+$$     serial0.pipe.endPoint    = "server"
+$$     serial0.tryNoRxLoss      = "TRUE"
+$$ to the .vmx, then on the guest:  bcdedit /debug on
+$$                                  bcdedit /dbgsettings serial debugport:1 baudrate:115200
+$$ and connect WinDbg to \\.\pipe\com_dbg), then run:
+$$
+$$     $$><C:\path\to\kernel_view.wds
+$$
+$$ UNVERIFIED: this has not been run. _EX_CALLBACK_ROUTINE_BLOCK's layout is
+$$ build-dependent, so step 2 prints the structure before using it. Confirm
+$$ that Function sits at +0x8 on your build before trusting step 3.
+
+.echo
+.echo ================================================================
+.echo  1. target, and whether unsigned code can load at all
+.echo ================================================================
+vertarget
+
+.echo
+.echo --- code integrity options (nt!g_CiOptions) ---
+.echo     0x0 = disabled, 0x6 = enforced, bit 1 (0x2) = test signing on
+.echo     Test signing being on is itself an artifact worth reporting.
+dd nt!g_CiOptions L1
+
+.echo
+.echo ================================================================
+.echo  2. structure layout - verify before trusting step 3
+.echo ================================================================
+.echo
+.echo --- nt!_EX_CALLBACK_ROUTINE_BLOCK: Function must be at +0x8 ---
+dt nt!_EX_CALLBACK_ROUTINE_BLOCK
+
+.echo
+.echo --- registered registry callback count ---
+dd nt!CmpCallBackCount L1
+
+.echo
+.echo ================================================================
+.echo  3. registry callbacks (CmRegisterCallbackEx)
+.echo ================================================================
+.echo
+.echo  CmpCallBackVector holds EX_FAST_REF entries: the low 4 bits are a
+.echo  reference count, so they are masked off to get the routine block.
+.echo  Any routine whose owning module is not on your baseline is the finding.
+.echo
+
+r $t0 = poi(nt!CmpCallBackCount) & 0xffffffff
+.printf "%d callback slot(s) in use\n\n", @$t0
+
+.for (r $t1 = 0; @$t1 < 0x40; r $t1 = @$t1 + 1)
+{
+    r $t2 = poi(nt!CmpCallBackVector + @$t1 * 8)
+    .if (@$t2 != 0)
+    {
+        r $t3 = @$t2 & 0xfffffffffffffff0
+        r $t4 = poi(@$t3 + 8)
+        .printf "slot %02d  block %p  routine %p  %y\n", @$t1, @$t3, @$t4, @$t4
+        .printf "         owning module: "
+        .block { lm a @$t4 }
+    }
+}
+
+.echo
+.echo ================================================================
+.echo  4. registered minifilters
+.echo ================================================================
+.echo
+.echo  Compare against k_known_filters[] in vmhide_detect.c. A filter at an
+.echo  FSFilter Anti-Virus altitude (320000-329999) that you cannot account
+.echo  for is the one to look at first.
+.echo
+!fltkd.filters
+
+.echo
+.echo --- filter frames and their altitude ranges ---
+!fltkd.frames
+
+.echo
+.echo ================================================================
+.echo  5. what to do with this
+.echo ================================================================
+.echo
+.echo  For every registry callback and every minifilter above:
+.echo    - resolve the owning module (printed above, or: lm a <routine>)
+.echo    - if the module is not one you installed, dump it and run
+.echo      vmhide_driver.yar over it
+.echo    - a module that is loaded but whose image file or service key is
+.echo      missing from user mode is already reported by vmhide_detect.c
+.echo
+.echo  To dump a suspect module for YARA:
+.echo    .writemem C:\out\suspect.sys <base> L?<size>
+.echo  (base and size come from: lm a <routine>)
+.echo
